@@ -1,19 +1,21 @@
 import os
+import re
 import time
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from google.genai.errors import APIError
+from google.genai.errors import APIError as GeminiAPIError
+from groq import Groq, GroqError
 from pydantic import BaseModel, Field, ValidationError
 
 load_dotenv()
 
-# Precios de referencia en USD por 1M de tokens (ajustá según tarifa vigente del modelo elegido)
-PRECIO_ENTRADA_USD_1M = 0.30
-PRECIO_SALIDA_USD_1M = 2.50
+# Valores por defecto de referencia en USD por 1M de tokens
+PRECIO_ENTRADA_USD_1M_DEFAULT = 0.30
+PRECIO_SALIDA_USD_1M_DEFAULT = 2.50
 
 
 class RutaOperativa(str, Enum):
@@ -66,26 +68,37 @@ Datos del caso:
 """
 
 
-def _resolver_config_llm(model_override: Optional[str] = None) -> tuple[str, genai.Client, str]:
+def _resolver_config_llm(model_override: Optional[str] = None) -> tuple[str, Any, str]:
     proveedor = (os.getenv("LLM_PROVIDER") or "gemini").strip().lower()
 
-    if proveedor != "gemini":
-        raise ValueError(
-            f"Proveedor LLM no soportado: '{proveedor}'. Valor esperado: 'gemini'."
-        )
+    if proveedor == "gemini":
+        api_key = os.getenv("GEMINI_API_KEY")
+        if not api_key:
+            raise RuntimeError("Falta configurar GEMINI_API_KEY en el entorno o archivo .env.")
+        modelo = (
+            model_override
+            or os.getenv("GEMINI_MODEL_NAME")
+            or "gemini-2.5-flash"
+        ).strip()
+        cliente = genai.Client(api_key=api_key)
+        return proveedor, cliente, modelo
 
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise RuntimeError("Falta configurar GEMINI_API_KEY en el entorno o archivo .env.")
+    if proveedor == "groq":
+        api_key = os.getenv("GROQ_API_KEY")
+        if not api_key:
+            raise RuntimeError("Falta configurar GROQ_API_KEY en el entorno o archivo .env.")
+        modelo = (
+            model_override
+            or os.getenv("GROQ_MODEL_NAME")
+            or os.getenv("GROQ_MODEL")
+            or "llama-3.3-70b-versatile"
+        ).strip()
+        cliente = Groq(api_key=api_key)
+        return proveedor, cliente, modelo
 
-    modelo = (
-        model_override
-        or os.getenv("GEMINI_MODEL_NAME")
-        or "gemini-3-flash-preview"
-    ).strip()
-
-    cliente = genai.Client(api_key=api_key)
-    return proveedor, cliente, modelo
+    raise ValueError(
+        f"Proveedor LLM no soportado: '{proveedor}'. Valores esperados: 'gemini', 'groq'."
+    )
 
 
 def _llamar_gemini(client: genai.Client, prompt: str, model: str) -> tuple[str, dict]:
@@ -106,10 +119,78 @@ def _llamar_gemini(client: genai.Client, prompt: str, model: str) -> tuple[str, 
     return texto, uso
 
 
-def _calcular_costo(uso: dict) -> float:
+def _llamar_groq(client: Groq, prompt: str, model: str) -> tuple[str, dict]:
+    response = client.chat.completions.create(
+        model=model,
+        temperature=0.1,
+        response_format={"type": "json_object"},
+        messages=[{"role": "user", "content": prompt}],
+    )
+    texto = (response.choices[0].message.content or "") if response.choices else ""
+    usage = response.usage
+    uso = {
+        "tokens_entrada": int(getattr(usage, "prompt_tokens", 0) or 0),
+        "tokens_salida": int(getattr(usage, "completion_tokens", 0) or 0),
+    }
+    return texto, uso
+
+
+def _llamar_llm(proveedor: str, client: Any, prompt: str, model: str) -> tuple[str, dict]:
+    if proveedor == "gemini":
+        return _llamar_gemini(client, prompt, model)
+    if proveedor == "groq":
+        return _llamar_groq(client, prompt, model)
+    raise ValueError(f"Proveedor LLM no soportado: '{proveedor}'.")
+
+
+def _normalizar_slug_modelo(modelo: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", modelo.strip()).strip("_").upper()
+    return slug or "MODELO_DEFAULT"
+
+
+def _leer_precio_con_fallback(
+    claves_ordenadas: list[str],
+    valor_defecto: float,
+) -> float:
+    for clave in claves_ordenadas:
+        raw = os.getenv(clave)
+        if raw is not None and raw.strip():
+            try:
+                precio = float(raw.strip().replace(",", "."))
+                if precio >= 0:
+                    return precio
+            except ValueError:
+                continue
+    return valor_defecto
+
+
+def _claves_precio_modelo(proveedor: str, modelo: str, sentido: str) -> list[str]:
+    """sentido: 'ENTRADA' o 'SALIDA'."""
+    slug_modelo = _normalizar_slug_modelo(modelo)
+    prov_upper = proveedor.strip().upper()
+    claves = [
+        f"{slug_modelo}_PRECIO_{sentido}_USD_1M",
+        f"{prov_upper}_{slug_modelo}_PRECIO_{sentido}_USD_1M",
+    ]
+    if prov_upper == "GROQ" and "LLAMA_3_3" in slug_modelo:
+        claves.append(f"GROQ_LLAMA_3_3_PRECIO_{sentido}_USD_1M")
+    claves.append(f"PRECIO_{sentido}_USD_1M")
+    return claves
+
+
+def _calcular_costo(uso: dict, modelo: str, proveedor: str = "gemini") -> float:
+    precio_entrada = _leer_precio_con_fallback(
+        _claves_precio_modelo(proveedor, modelo, "ENTRADA"),
+        PRECIO_ENTRADA_USD_1M_DEFAULT,
+    )
+    precio_salida = _leer_precio_con_fallback(
+        _claves_precio_modelo(proveedor, modelo, "SALIDA"),
+        PRECIO_SALIDA_USD_1M_DEFAULT,
+    )
+
     costo = (
-        (uso["tokens_entrada"] / 1_000_000) * PRECIO_ENTRADA_USD_1M
-        + (uso["tokens_salida"] / 1_000_000) * PRECIO_SALIDA_USD_1M
+        (uso["tokens_entrada"] / 1_000_000) * precio_entrada
+        + (uso["tokens_salida"] / 1_000_000) * precio_salida
     )
     return round(costo, 8)
 
@@ -127,9 +208,9 @@ def motor(entrada: Entrada, model: Optional[str] = None) -> dict:
 
     try:
         proveedor, client, modelo_resuelto = _resolver_config_llm(model_override=model)
-        texto, uso = _llamar_gemini(client, prompt_base, modelo_resuelto)
+        texto, uso = _llamar_llm(proveedor, client, prompt_base, modelo_resuelto)
         latencia_ms = (time.perf_counter() - inicio) * 1000
-        costo_usd = _calcular_costo(uso)
+        costo_usd = _calcular_costo(uso, modelo_resuelto, proveedor=proveedor)
 
         try:
             salida = Salida.model_validate_json(texto)
@@ -154,13 +235,13 @@ def motor(entrada: Entrada, model: Optional[str] = None) -> dict:
                 "Corregí estrictamente esos campos y devolvé solo el JSON válido."
             )
             inicio_reintento = time.perf_counter()
-            texto_2, uso_2 = _llamar_gemini(client, prompt_reintento, modelo_resuelto)
+            texto_2, uso_2 = _llamar_llm(proveedor, client, prompt_reintento, modelo_resuelto)
             latencia_ms += (time.perf_counter() - inicio_reintento) * 1000
             uso_total = {
                 "tokens_entrada": uso["tokens_entrada"] + uso_2["tokens_entrada"],
                 "tokens_salida": uso["tokens_salida"] + uso_2["tokens_salida"],
             }
-            costo_usd = _calcular_costo(uso_total)
+            costo_usd = _calcular_costo(uso_total, modelo_resuelto, proveedor=proveedor)
 
             try:
                 salida_2 = Salida.model_validate_json(texto_2)
@@ -192,7 +273,7 @@ def motor(entrada: Entrada, model: Optional[str] = None) -> dict:
                     "latencia_ms": round(latencia_ms, 1),
                 }
 
-    except APIError as api_err:
+    except (GeminiAPIError, GroqError) as api_err:
         latencia_ms = (time.perf_counter() - inicio) * 1000
         return {
             "ok": False,
